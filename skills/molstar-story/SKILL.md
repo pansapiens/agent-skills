@@ -144,6 +144,7 @@ Keep these recurring traps in mind:
   ```
 - **Explicit cameras prevent jarring jumps:** Always call `b.camera(position=(...), target=(...), up=(0.0, 1.0, 0.0))` per snapshot using the precomputed component centroids rather than relying on auto-zoom.
 - **Keep bundles lightweight:** Strip waters/solvents and export only the chains needed for the story; a 10-20 structure story typically packs into ~300-600 KB as standalone HTML.
+- **Avoid Z-fighting on coloured surface patches:** Do **not** create separate `"surface"` representations on `"all"` (e.g. grey) and on residue subsets (e.g. coloured patches) — their overlapping triangles will Z-fight. Instead, create a **single** `"surface"` representation on `"all"` (note: the MVS representation type is `"surface"`, not `"molecular_surface"`) and attach multiple `color` child nodes with `selector` (base `{"color": "#cbd5e1"}` first, followed by `{"color": "#10b981", "selector": [...]}` for each residue group). In `molviewspec`, chain `.color(color="#cbd5e1").color(color="#10b981", selector=...)` on the single `surface` representation.
 
 ## Bundled Files & External References
 
