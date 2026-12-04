@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# buzzk-shell - launch a harness with identity secrets masked away.
+#
+# Masks ~/.config/buzz from the ENTIRE process tree of the launched command
+# and exposes only the named identity's buzzk broker socket, presetting
+# BUZZK_IDENTITY so plain `buzzk <args>` works inside. Agents started this
+# way cannot read any identity .env (their own or others') - they act via
+# buzzk only. Normal launches remain unmasked by default; this is opt-in.
+#
+# usage: buzzk-shell [--extra-mask PATH]... <identity> <harness command...>
+#   e.g. buzzk-shell pi-vrboxen pi
+#        buzzk-shell --extra-mask ~/.ssh omp-vrboxen omp
+set -euo pipefail
+
+usage() {
+  echo "usage: buzzk-shell [--extra-mask PATH]... <identity> <harness command...>" >&2
+  exit 64
+}
+
+extra=()
+while [[ "${1:-}" == "--extra-mask" ]]; do
+  [[ $# -ge 2 ]] || usage
+  extra+=(--tmpfs "$2")
+  shift 2
+done
+[[ $# -ge 2 ]] || usage
+NAME="$1"
+shift
+
+[[ "$NAME" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "buzzk-shell: bad identity name '$NAME'" >&2; exit 64; }
+XDG="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+SOCK="$XDG/buzzk/$NAME.sock"
+[[ -S "$SOCK" ]] || {
+  echo "buzzk-shell: no broker socket for '$NAME' (is buzzk-broker running? systemctl --user start buzzk-broker)" >&2
+  exit 69
+}
+command -v bwrap >/dev/null 2>&1 || { echo "buzzk-shell: bwrap not found; refusing to run unmasked" >&2; exit 69; }
+
+# Order matters: bind / first, then mask the secret dir and the sockets dir,
+# then re-bind ONLY this identity's socket (rw - Unix socket connect needs
+# write permission on the socket inode, so --ro-bind would break it).
+exec bwrap --dev-bind / / \
+     --tmpfs "$HOME/.config/buzz" \
+     ${extra[@]+"${extra[@]}"} \
+     --tmpfs "$XDG/buzzk" \
+     --bind "$SOCK" "$SOCK" \
+     --setenv BUZZK_IDENTITY "$NAME" \
+     -- "$@"

@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""buzzk - run the buzz CLI as a named agent identity.
+
+Usage:
+  buzzk <name> <buzz args...>    run buzz as identity <name>
+  buzzk <buzz args...>           identity taken from $BUZZK_IDENTITY
+                                  (set automatically inside buzzk-shell)
+  buzzk --list                   list identity names (no paths, no secrets)
+  buzzk --show-env-names <name>  print the NAMES of env vars buzz would receive
+  buzzk (no args / --help)       this text + available identities
+
+Per call, identity <name> resolves as:
+  1. broker socket $XDG_RUNTIME_DIR/buzzk/<name>.sock exists -> argv is
+     forwarded there (the broker runs outside agent sandboxes and reads the
+     identity's env file itself);
+  2. otherwise $BUZZ_CLIENTS_DIR/<name>/.env (default
+     ~/.config/buzz/clients/<name>/.env) is parsed directly and ONLY
+     BUZZ_RELAY_URL / BUZZ_PRIVATE_KEY / BUZZ_AUTH_TAG are passed to the
+     buzz subprocess. Key material is never printed and never appears in
+     any command line.
+"""
+
+import base64
+import json
+import os
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+
+BUZZ_VARS = ("BUZZ_RELAY_URL", "BUZZ_PRIVATE_KEY", "BUZZ_AUTH_TAG")
+NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+TIMEOUT_S = 180
+
+
+def die(msg, code=64):
+    print(f"buzzk: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def clients_dir():
+    return os.environ.get(
+        "BUZZ_CLIENTS_DIR",
+        os.path.join(os.path.expanduser("~"), ".config", "buzz", "clients"),
+    )
+
+
+def runtime_dir():
+    xdg = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    return os.path.join(xdg, "buzzk")
+
+
+def parse_env_file(path):
+    """Parse KEY=VALUE lines; return only the three BUZZ_* vars.
+
+    Skips blanks/comments, tolerates an 'export ' prefix and symmetric
+    quoting. BUZZ_AUTH_TAG values (JSON, possibly with spaces) are taken as
+    the whole rest of the line after the first '='.
+    """
+    out = {}
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].lstrip()
+            if "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+                val = val[1:-1]
+            if key in BUZZ_VARS and key not in out:
+                out[key] = val
+    return out
+
+
+def env_file_for(name):
+    return os.path.join(clients_dir(), name, ".env")
+
+
+def warn_perms(name, path):
+    try:
+        if stat.S_IMODE(os.stat(path).st_mode) != 0o600:
+            print(f"buzzk: warning: identity '{name}' env file is not mode 600", file=sys.stderr)
+    except OSError:
+        pass
+
+
+def resolve_direct(name):
+    """Load the identity's vars from disk; die with a clean error if absent."""
+    path = env_file_for(name)
+    if not os.path.isfile(path):
+        avail = ", ".join(list_identities()) or "none"
+        die(f"unknown identity '{name}' (available: {avail})", 66)
+    env = parse_env_file(path)
+    if "BUZZ_RELAY_URL" not in env or "BUZZ_PRIVATE_KEY" not in env:
+        die(f"identity '{name}' env file is missing BUZZ_RELAY_URL/BUZZ_PRIVATE_KEY", 66)
+    warn_perms(name, path)
+    return env
+
+
+def list_identities():
+    names = set()
+    try:
+        for e in os.listdir(clients_dir()):
+            if os.path.isfile(env_file_for(e)):
+                names.add(e)
+    except OSError:
+        pass
+    try:
+        for e in os.listdir(runtime_dir()):
+            if e.endswith(".sock"):
+                names.add(e[: -len(".sock")])
+    except OSError:
+        pass
+    return sorted(names)
+
+
+def broker_call(name, argv):
+    """Forward to the broker socket. Exits the process on any reply.
+    Returns None only when there is no socket / connection fails."""
+    sock_path = os.path.join(runtime_dir(), f"{name}.sock")
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(TIMEOUT_S + 10)
+        s.connect(sock_path)
+    except OSError:
+        return None
+    with s:
+        try:
+            s.sendall((json.dumps({"argv": argv, "cwd": os.getcwd()}) + "\n").encode())
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+            reply = json.loads(buf.decode())
+        except (OSError, ValueError) as e:
+            die(f"broker communication failed for '{name}': {e}", 66)
+    if "error" in reply:
+        print(f"buzzk: broker error for '{name}': {reply['error']}", file=sys.stderr)
+        sys.exit(66)
+    sys.stdout.buffer.write(base64.b64decode(reply.get("out", "")))
+    sys.stdout.buffer.flush()
+    sys.stderr.buffer.write(base64.b64decode(reply.get("err", "")))
+    sys.stderr.buffer.flush()
+    sys.exit(reply.get("exit", 1))
+
+
+def find_buzz():
+    buzz = shutil.which("buzz")
+    if not buzz:
+        cand = os.path.join(os.path.expanduser("~"), ".local", "bin", "buzz")
+        if os.access(cand, os.X_OK):
+            buzz = cand
+    if not buzz:
+        die("'buzz' CLI not found on PATH or ~/.local/bin/buzz", 69)
+    return buzz
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__.strip(), file=sys.stderr)
+        print(f"buzzk: available identities: {', '.join(list_identities()) or 'none'}", file=sys.stderr)
+        sys.exit(64)
+
+    if args[0] == "--list":
+        for n in list_identities():
+            print(n)
+        sys.exit(0)
+
+    if args[0] == "--show-env-names":
+        if len(args) != 2 or not NAME_RE.match(args[1]):
+            die("usage: buzzk --show-env-names <name>", 64)
+        env = resolve_direct(args[1])
+        for k in BUZZ_VARS:
+            if k in env:
+                print(k)
+        sys.exit(0)
+
+    known = set(list_identities())
+    if known and args[0] in known:
+        name, buzz_args = args[0], args[1:]
+    elif os.environ.get("BUZZK_IDENTITY"):
+        name = os.environ["BUZZK_IDENTITY"].strip()
+        if not NAME_RE.match(name):
+            die(f"invalid BUZZK_IDENTITY '{name}'", 64)
+        buzz_args = args
+    elif NAME_RE.match(args[0]):
+        die(f"unknown identity '{args[0]}' (available: {', '.join(sorted(known)) or 'none'}); "
+            "if this is a buzz subcommand, set BUZZK_IDENTITY or name the identity first", 66)
+    else:
+        die("no identity given and BUZZK_IDENTITY is unset "
+            f"(available: {', '.join(sorted(known)) or 'none'})", 64)
+
+    if not buzz_args:
+        die(f"nothing to run for '{name}' (usage: buzzk <name> <buzz args...>)", 64)
+
+    # 1. Broker path (the only path available inside a buzzk-shell sandbox).
+    if broker_call(name, buzz_args) is None:
+        # 2. Direct path.
+        env = resolve_direct(name)
+        child_env = os.environ.copy()
+        child_env.update(env)
+        sys.exit(subprocess.run([find_buzz()] + buzz_args, env=child_env).returncode)
+
+
+if __name__ == "__main__":
+    main()

@@ -24,7 +24,7 @@ own messages, recent per-channel messages are scanned at startup and our own
 post ids tracked live.
 
 Sending is deliberately NOT handled here - reply using the `buzz` CLI
-(`scripts/buzz.sh`), which signs, threads, and mention-tags correctly.
+via `buzzk <name> <buzz args>`, which signs, threads, and mention-tags correctly.
 """
 import asyncio
 import json
