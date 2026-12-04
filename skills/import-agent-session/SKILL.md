@@ -1,13 +1,14 @@
 ---
 name: import-agent-session
 description: >-
-  Discover and import previous coding session transcripts from Claude Code
-  (or Claude Code Switch) so the current agent can resume work with full context.
-  Use when the user says things like "continue from Claude Code", "find previous
-  sessions for this project", "resume where we left off", "pick up from my last
-  Claude session", or "import context from a previous coding session". Also use
-  when switching between coding agents and the user wants to carry over context
-  from a prior Claude Code session.
+  Discover and import previous coding session transcripts from Claude Code,
+  Claude Code Switch (CCS), omp, pi, or Gemini CLI so the current agent can
+  resume work with full context. Use when the user says things like "continue
+  from Claude Code", "find previous sessions for this project", "resume where
+  we left off", "pick up from my last Claude session", or "import context from
+  a previous coding session". Also use when switching between coding agents
+  and the user wants to carry over context from a prior session. Sessions may
+  live in Claude Code, CCS, omp, pi, or Antigravity (agy) stores.
 ---
 
 # Import Agent Session
@@ -49,6 +50,63 @@ Each line is a JSON object. Key fields:
 - `sessionId`: UUID identifying the session
 - `isMeta`: If `true`, this is a system/meta message (skip when summarising)
 
+## Other agent session stores
+
+Not all sessions live under `~/.claude`. If no Claude/CCS session matches — or the user mentions omp, pi, or Antigravity (agy) — check these too. Gemini CLI is now called **Antigravity** (agy).
+
+### omp — `~/.omp/agent/sessions/<project-key>/`
+
+`<project-key>` is the cwd flattened the same way as Claude Code (`/home/user/robots` → `-home-user-robots`). Each session is a **directory** named `<timestamp>_<uuid>/` containing:
+
+- **`changes.jsonl`** — one record per tool call: `{"type":"call","agent","tool","start","label","script"}`. This is the primary evidence; assistant prose is NOT retained, so reconstruct intent from call scripts.
+- **`local/N.log`** — numbered tool-output logs, often empty.
+- **`blobs/`** — file snapshots.
+
+Discovery:
+
+```bash
+PROJECT_KEY="-$(pwd | sed 's|/|-|g; s|^-||')"
+ls -dt ~/.omp/agent/sessions/"${PROJECT_KEY}"/*/ 2>/dev/null
+ls ~/.omp/agent/sessions/ 2>/dev/null   # fallback: all projects
+```
+
+Summarise from `changes.jsonl` (first/last call, count, tools used):
+
+```python
+import json
+for line in open(session_dir + '/changes.jsonl'):
+    j = json.loads(line)
+    if j.get('type') == 'call':
+        print(j.get('label') or j.get('script', '')[:120])
+```
+
+The current live conversation has its own directory here — exclude the session whose `changes.jsonl` contains calls you just made.
+
+### pi — `~/.pi/agent/sessions/<project-key>/`
+
+`<project-key>` is a flattened cwd in pi's own scheme (leading/trailing dashes, e.g. `-ai-slopspace--`, `----` for `/`); it is NOT always the Claude-style key, so match with a glob: `ls -dt ~/.pi/agent/sessions/*robots*/`. Each session is one `<timestamp>_<uuid>.jsonl` file. JSONL records: first line `{"type":"session","cwd":...}`, then `model_change`, `thinking_level_change`, and `message` records with role and text content. Filter `type == "message"` when summarising.
+
+### Antigravity (agy, formerly Gemini CLI) — `~/.gemini/antigravity{,-cli,-ide}/`
+
+Three products share the layout: `antigravity` (app, instance `default`), `antigravity-cli` (`cli`), `antigravity-ide` (`ide`). Per root:
+
+- **`conversations/<uuid>.db` (+`-wal`)** — newer versions: SQLite of protobuf blobs. Decode with this skill's bundled decoder (`scripts/` beside SKILL.md): `python3 scripts/agy_decode.py ~/.gemini/antigravity-cli/conversations/<uuid>.db --wal <uuid>.db-wal -o trajectory.json` (needs `pip install protobuf`; output matches the vendor `.trajectory.json` shape, summary on stderr). The schema `scripts/agy_descriptors.pb` was extracted from an `agy` binary with `scripts/extract_descriptors.py BINARY OUT.pb` — if the summary reports high `unknown_fields`, Antigravity was upgraded: re-extract from the local `agy` binary.
+- **`conversations/<uuid>.trajectory.json`** — plain-JSON trajectory when the vendor writes it; `metadata.workspaces[0].workspaceFolderAbsoluteUri` (strip `file://`) is the cwd, `generatorMetadata[].chatModel.model` the model (opaque ids like `MODEL_PLACEHOLDER_M418`), `steps[].type` includes `CORTEX_STEP_TYPE_USER_INPUT` with the first user text.
+- **`conversations/<uuid>.pb`** — older, encrypted, NOT decodable; fall back to summaries.
+- **`brain/<uuid>/`** — working artifacts; `brain/<uuid>/.system_generated/logs/transcript.jsonl` is a step-per-line transcript; `USER_INPUT` lines wrap the request in `<USER_REQUEST>…</USER_REQUEST>`.
+- **`conversation_summaries.db`** — metadata + search for every session: tables `conversation_summaries` (`conversation_id`, `title`, `preview`, `step_count`, `workspace_uris`, `parent_conversation_id`, `agent_name`, `last_modified_time`) and full-text `conversations_fts` (absent in older versions).
+- **`history.jsonl`** — CLI `conversationId` → `workspace` (cwd) mapping.
+
+To locate a project's sessions when the id is unknown, query the summaries DB or grep the roots:
+
+```bash
+sqlite3 ~/.gemini/antigravity-cli/conversation_summaries.db \
+  "select conversation_id, title, last_modified_time from conversation_summaries order by last_modified_time desc"
+grep -rl "playground/robots" ~/.gemini/antigravity*/brain 2>/dev/null | head
+```
+
+Legacy Gemini CLI data still lives in `~/.gemini/tmp/<sha256-of-path>/logs.json` (JSON array of `{sessionId, type, message, timestamp}`); the hash is not derivable from the cwd — grep `checkpoint.json`/`logs.json` for the path.
+
 ## Workflow
 
 ### Step 1: Determine project key
@@ -82,6 +140,7 @@ If no exact match is found, list available project directories and let the user 
 ```bash
 ls ~/.claude/projects/ 2>/dev/null
 ls ~/.ccs/instances/*/projects/ 2>/dev/null
+ls ~/.omp/agent/sessions/ ~/.pi/agent/sessions/ 2>/dev/null   # other agents; see "Other agent session stores"
 ```
 
 ### Step 3: Present sessions to the user
